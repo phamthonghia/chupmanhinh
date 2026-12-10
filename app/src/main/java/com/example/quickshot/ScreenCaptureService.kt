@@ -39,6 +39,7 @@ class ScreenCaptureService : Service() {
     private var floatingButton: Button? = null
     private var mediaProjection: MediaProjection? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var isCapturing = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -63,13 +64,23 @@ class ScreenCaptureService : Service() {
             mediaProjection = projectionManager.getMediaProjection(resultCode, resultData)
             mediaProjection?.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() {
-                    mediaProjection = null
+                    mainHandler.post {
+                        mediaProjection = null
+                        Toast.makeText(
+                            this@ScreenCaptureService,
+                            "Phiên chụp đã dừng, mở app cấp lại 1 lần",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
                 }
             }, mainHandler)
 
             if (floatingButton == null) {
                 showFloatingButton()
+            } else {
+                floatingButton?.visibility = View.VISIBLE
             }
+            Toast.makeText(this, "Sẵn sàng chụp 1 chạm", Toast.LENGTH_SHORT).show()
         }
         return START_STICKY
     }
@@ -110,7 +121,7 @@ class ScreenCaptureService : Service() {
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (event.rawX - initialTouchX).toInt()
                     val dy = (event.rawY - initialTouchY).toInt()
-                    if (abs(dx) > 10 || abs(dy) > 10) {
+                    if (abs(dx) > 12 || abs(dy) > 12) {
                         isMoved = true
                         params.x = initialX + dx
                         params.y = initialY + dy
@@ -121,10 +132,8 @@ class ScreenCaptureService : Service() {
                 MotionEvent.ACTION_UP -> {
                     if (!isMoved) {
                         v.performClick()
-                        true
-                    } else {
-                        false
                     }
+                    true
                 }
                 else -> false
             }
@@ -139,18 +148,43 @@ class ScreenCaptureService : Service() {
     }
 
     private fun captureOnce() {
+        if (isCapturing) return
+
         val projection = mediaProjection
         if (projection == null) {
-            Toast.makeText(this, "Quyền chụp đã hết hạn, hãy mở app cấp lại", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Chưa có quyền chụp, hãy mở app cấp quyền", Toast.LENGTH_SHORT).show()
             return
         }
 
+        isCapturing = true
         val btn = floatingButton
         btn?.visibility = View.INVISIBLE
 
         mainHandler.postDelayed({
             var virtualDisplay: VirtualDisplay? = null
             var imageReader: ImageReader? = null
+            var finished = false
+
+            fun cleanup(showToastMsg: String? = null) {
+                if (finished) return
+                finished = true
+                try {
+                    virtualDisplay?.release()
+                    imageReader?.setOnImageAvailableListener(null, null)
+                    imageReader?.close()
+                } catch (_: Exception) {
+                }
+                btn?.visibility = View.VISIBLE
+                isCapturing = false
+                if (showToastMsg != null) {
+                    Toast.makeText(this, showToastMsg, Toast.LENGTH_SHORT).show()
+                }
+            }
+
+            val timeoutRunnable = Runnable {
+                cleanup("Không lấy được khung hình, thử bấm lại")
+            }
+
             try {
                 val metrics = DisplayMetrics()
                 @Suppress("DEPRECATION")
@@ -159,53 +193,56 @@ class ScreenCaptureService : Service() {
                 val height = metrics.heightPixels
                 val density = metrics.densityDpi
 
-                imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-                virtualDisplay = projection.createVirtualDisplay(
-                    "QuickShotDisplay",
-                    width,
-                    height,
-                    density,
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                    imageReader.surface,
-                    null,
-                    mainHandler
-                )
-
-                mainHandler.postDelayed({
-                    val image = imageReader?.acquireLatestImage()
-                    if (image != null) {
+                imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
+                imageReader?.setOnImageAvailableListener({ reader ->
+                    if (finished) return@setOnImageAvailableListener
+                    val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                    try {
                         val plane = image.planes[0]
                         val buffer = plane.buffer
                         val pixelStride = plane.pixelStride
                         val rowStride = plane.rowStride
                         val rowPadding = rowStride - pixelStride * width
 
-                        val bitmap = Bitmap.createBitmap(
+                        val rawBitmap = Bitmap.createBitmap(
                             width + rowPadding / pixelStride,
                             height,
                             Bitmap.Config.ARGB_8888
                         )
-                        bitmap.copyPixelsFromBuffer(buffer)
-                        image.close()
+                        rawBitmap.copyPixelsFromBuffer(buffer)
+                        val cropped = Bitmap.createBitmap(rawBitmap, 0, 0, width, height)
+                        if (cropped != rawBitmap) rawBitmap.recycle()
 
-                        val cropped = Bitmap.createBitmap(bitmap, 0, 0, width, height)
                         saveBitmapToGallery(cropped)
-                        Toast.makeText(this, "Đã lưu ảnh vào Pictures/chupmanhinh", Toast.LENGTH_SHORT).show()
-                    } else {
-                        Toast.makeText(this, "Không lấy được khung hình", Toast.LENGTH_SHORT).show()
-                    }
+                        cropped.recycle()
 
-                    virtualDisplay?.release()
-                    imageReader?.close()
-                    btn?.visibility = View.VISIBLE
-                }, 150)
+                        mainHandler.removeCallbacks(timeoutRunnable)
+                        cleanup("Đã lưu ảnh vào Pictures/chupmanhinh")
+                    } catch (e: Exception) {
+                        mainHandler.removeCallbacks(timeoutRunnable)
+                        cleanup("Lỗi xử lý ảnh: ${e.message}")
+                    } finally {
+                        image.close()
+                    }
+                }, mainHandler)
+
+                virtualDisplay = projection.createVirtualDisplay(
+                    "chupmanhinhDisplay",
+                    width,
+                    height,
+                    density,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                    imageReader?.surface,
+                    null,
+                    mainHandler
+                )
+
+                mainHandler.postDelayed(timeoutRunnable, 1500)
             } catch (e: Exception) {
-                virtualDisplay?.release()
-                imageReader?.close()
-                btn?.visibility = View.VISIBLE
-                Toast.makeText(this, "Lỗi chụp: ${e.message}", Toast.LENGTH_SHORT).show()
+                mainHandler.removeCallbacks(timeoutRunnable)
+                cleanup("Lỗi tạo khung hình: ${e.message}")
             }
-        }, 120)
+        }, 150)
     }
 
     private fun saveBitmapToGallery(bitmap: Bitmap) {
@@ -256,7 +293,12 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onDestroy() {
-        floatingButton?.let { windowManager.removeView(it) }
+        floatingButton?.let {
+            try {
+                windowManager.removeView(it)
+            } catch (_: Exception) {
+            }
+        }
         floatingButton = null
         mediaProjection?.stop()
         mediaProjection = null
