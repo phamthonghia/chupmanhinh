@@ -27,6 +27,7 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -161,88 +162,122 @@ class ScreenCaptureService : Service() {
         btn?.visibility = View.INVISIBLE
 
         mainHandler.postDelayed({
-            var virtualDisplay: VirtualDisplay? = null
-            var imageReader: ImageReader? = null
-            var finished = false
+            runCaptureAttempt(projection, attempt = 1)
+        }, 180)
+    }
 
-            fun cleanup(showToastMsg: String? = null) {
-                if (finished) return
-                finished = true
-                try {
-                    virtualDisplay?.release()
-                    imageReader?.setOnImageAvailableListener(null, null)
-                    imageReader?.close()
-                } catch (_: Exception) {
-                }
-                btn?.visibility = View.VISIBLE
-                isCapturing = false
-                if (showToastMsg != null) {
-                    Toast.makeText(this, showToastMsg, Toast.LENGTH_SHORT).show()
-                }
-            }
+    private fun runCaptureAttempt(projection: MediaProjection, attempt: Int) {
+        val btn = floatingButton
+        var virtualDisplay: VirtualDisplay? = null
+        var imageReader: ImageReader? = null
+        var finished = false
 
-            val timeoutRunnable = Runnable {
-                cleanup("Không lấy được khung hình, thử bấm lại")
-            }
-
+        fun finishAttempt(successMsg: String? = null, retryIfNeeded: Boolean = false) {
+            if (finished) return
+            finished = true
             try {
-                val metrics = DisplayMetrics()
-                @Suppress("DEPRECATION")
-                windowManager.defaultDisplay.getRealMetrics(metrics)
-                val width = metrics.widthPixels
-                val height = metrics.heightPixels
-                val density = metrics.densityDpi
-
-                imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
-                imageReader?.setOnImageAvailableListener({ reader ->
-                    if (finished) return@setOnImageAvailableListener
-                    val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
-                    try {
-                        val plane = image.planes[0]
-                        val buffer = plane.buffer
-                        val pixelStride = plane.pixelStride
-                        val rowStride = plane.rowStride
-                        val rowPadding = rowStride - pixelStride * width
-
-                        val rawBitmap = Bitmap.createBitmap(
-                            width + rowPadding / pixelStride,
-                            height,
-                            Bitmap.Config.ARGB_8888
-                        )
-                        rawBitmap.copyPixelsFromBuffer(buffer)
-                        val cropped = Bitmap.createBitmap(rawBitmap, 0, 0, width, height)
-                        if (cropped != rawBitmap) rawBitmap.recycle()
-
-                        saveBitmapToGallery(cropped)
-                        cropped.recycle()
-
-                        mainHandler.removeCallbacks(timeoutRunnable)
-                        cleanup("Đã lưu ảnh vào Pictures/chupmanhinh")
-                    } catch (e: Exception) {
-                        mainHandler.removeCallbacks(timeoutRunnable)
-                        cleanup("Lỗi xử lý ảnh: ${e.message}")
-                    } finally {
-                        image.close()
-                    }
-                }, mainHandler)
-
-                virtualDisplay = projection.createVirtualDisplay(
-                    "chupmanhinhDisplay",
-                    width,
-                    height,
-                    density,
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                    imageReader?.surface,
-                    null,
-                    mainHandler
-                )
-
-                mainHandler.postDelayed(timeoutRunnable, 1500)
-            } catch (e: Exception) {
-                mainHandler.removeCallbacks(timeoutRunnable)
-                cleanup("Lỗi tạo khung hình: ${e.message}")
+                virtualDisplay?.release()
+                imageReader?.setOnImageAvailableListener(null, null)
+                imageReader?.close()
+            } catch (_: Exception) {
             }
-        }, 150)
+
+            if (retryIfNeeded && attempt < 2) {
+                mainHandler.postDelayed({
+                    runCaptureAttempt(projection, attempt + 1)
+                }, 200)
+                return
+            }
+
+            btn?.visibility = View.VISIBLE
+            isCapturing = false
+            if (successMsg != null) {
+                Toast.makeText(this, successMsg, Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        val timeoutRunnable = Runnable {
+            finishAttempt(
+                successMsg = if (attempt >= 2) "Không lấy được khung hình, thử bấm lại" else null,
+                retryIfNeeded = attempt < 2
+            )
+        }
+
+        try {
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.getRealMetrics(metrics)
+            val width = metrics.widthPixels.coerceAtLeast(1)
+            val height = metrics.heightPixels.coerceAtLeast(1)
+            val density = metrics.densityDpi
+
+            imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+            imageReader?.setOnImageAvailableListener({ reader ->
+                if (finished) return@setOnImageAvailableListener
+                val image = try {
+                    reader.acquireLatestImage() ?: reader.acquireNextImage()
+                } catch (_: Exception) {
+                    null
+                } ?: return@setOnImageAvailableListener
+
+                try {
+                    val plane = image.planes[0]
+                    val buffer: ByteBuffer = plane.buffer
+                    val pixelStride = plane.pixelStride
+                    val rowStride = plane.rowStride
+                    val rowPadding = (rowStride - pixelStride * width).coerceAtLeast(0)
+                    val paddedWidth = width + rowPadding / pixelStride
+
+                    val rawBitmap = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
+                    buffer.rewind()
+                    rawBitmap.copyPixelsFromBuffer(buffer)
+
+                    val finalBitmap = if (paddedWidth != width) {
+                        val cropped = Bitmap.createBitmap(rawBitmap, 0, 0, width, height)
+                        rawBitmap.recycle()
+                        cropped
+                    } else {
+                        rawBitmap
+                    }
+
+                    saveBitmapToGallery(finalBitmap)
+                    finalBitmap.recycle()
+
+                    mainHandler.removeCallbacks(timeoutRunnable)
+                    finishAttempt(successMsg = "Đã lưu ảnh vào Pictures/chupmanhinh")
+                } catch (e: Exception) {
+                    mainHandler.removeCallbacks(timeoutRunnable)
+                    finishAttempt(
+                        successMsg = if (attempt >= 2) "Lỗi lưu ảnh: ${e.message}" else null,
+                        retryIfNeeded = attempt < 2
+                    )
+                } finally {
+                    try {
+                        image.close()
+                    } catch (_: Exception) {
+                    }
+                }
+            }, mainHandler)
+
+            virtualDisplay = projection.createVirtualDisplay(
+                "chupmanhinhDisplay",
+                width,
+                height,
+                density,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                imageReader?.surface,
+                null,
+                mainHandler
+            )
+
+            mainHandler.postDelayed(timeoutRunnable, 2000)
+        } catch (e: Exception) {
+            mainHandler.removeCallbacks(timeoutRunnable)
+            finishAttempt(
+                successMsg = if (attempt >= 2) "Lỗi tạo khung hình: ${e.message}" else null,
+                retryIfNeeded = attempt < 2
+            )
+        }
     }
 
     private fun saveBitmapToGallery(bitmap: Bitmap) {
