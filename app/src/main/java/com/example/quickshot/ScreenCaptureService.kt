@@ -60,29 +60,29 @@ class ScreenCaptureService : Service() {
             intent?.getParcelableExtra(EXTRA_RESULT_DATA)
         }
 
-        if (resultCode != -999 && resultData != null) {
-            mediaProjection?.stop()
-            mediaProjection = projectionManager.getMediaProjection(resultCode, resultData)
-            mediaProjection?.registerCallback(object : MediaProjection.Callback() {
+        if (resultCode != -999 && resultData != null && mediaProjection == null) {
+            val projection = projectionManager.getMediaProjection(resultCode, resultData)
+            projection.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() {
                     mainHandler.post {
                         mediaProjection = null
                         Toast.makeText(
                             this@ScreenCaptureService,
-                            "Phiên chụp đã dừng, mở app cấp lại 1 lần",
+                            "Phiên chụp đã dừng, mở app cấp lại",
                             Toast.LENGTH_SHORT
                         ).show()
                     }
                 }
             }, mainHandler)
-
-            if (floatingButton == null) {
-                showFloatingButton()
-            } else {
-                floatingButton?.visibility = View.VISIBLE
-            }
-            Toast.makeText(this, "Sẵn sàng chụp 1 chạm", Toast.LENGTH_SHORT).show()
+            mediaProjection = projection
         }
+
+        if (floatingButton == null) {
+            showFloatingButton()
+        } else {
+            floatingButton?.visibility = View.VISIBLE
+        }
+
         return START_STICKY
     }
 
@@ -153,7 +153,7 @@ class ScreenCaptureService : Service() {
 
         val projection = mediaProjection
         if (projection == null) {
-            Toast.makeText(this, "Chưa có quyền chụp, hãy mở app cấp quyền", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Chưa có phiên chụp, mở app cấp quyền", Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -162,17 +162,17 @@ class ScreenCaptureService : Service() {
         btn?.visibility = View.INVISIBLE
 
         mainHandler.postDelayed({
-            runCaptureAttempt(projection, attempt = 1)
-        }, 180)
+            runCaptureAttempt(projection)
+        }, 150)
     }
 
-    private fun runCaptureAttempt(projection: MediaProjection, attempt: Int) {
+    private fun runCaptureAttempt(projection: MediaProjection) {
         val btn = floatingButton
         var virtualDisplay: VirtualDisplay? = null
         var imageReader: ImageReader? = null
         var finished = false
 
-        fun finishAttempt(successMsg: String? = null, retryIfNeeded: Boolean = false) {
+        fun cleanup(msg: String? = null) {
             if (finished) return
             finished = true
             try {
@@ -181,26 +181,15 @@ class ScreenCaptureService : Service() {
                 imageReader?.close()
             } catch (_: Exception) {
             }
-
-            if (retryIfNeeded && attempt < 2) {
-                mainHandler.postDelayed({
-                    runCaptureAttempt(projection, attempt + 1)
-                }, 200)
-                return
-            }
-
             btn?.visibility = View.VISIBLE
             isCapturing = false
-            if (successMsg != null) {
-                Toast.makeText(this, successMsg, Toast.LENGTH_SHORT).show()
+            if (msg != null) {
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             }
         }
 
         val timeoutRunnable = Runnable {
-            finishAttempt(
-                successMsg = if (attempt >= 2) "Không lấy được khung hình, thử bấm lại" else null,
-                retryIfNeeded = attempt < 2
-            )
+            cleanup("Không lấy được khung hình, bấm lại")
         }
 
         try {
@@ -244,13 +233,10 @@ class ScreenCaptureService : Service() {
                     finalBitmap.recycle()
 
                     mainHandler.removeCallbacks(timeoutRunnable)
-                    finishAttempt(successMsg = "Đã lưu ảnh vào Pictures/chupmanhinh")
+                    cleanup("Đã lưu ảnh vào Pictures/chupmanhinh")
                 } catch (e: Exception) {
                     mainHandler.removeCallbacks(timeoutRunnable)
-                    finishAttempt(
-                        successMsg = if (attempt >= 2) "Lỗi lưu ảnh: ${e.message}" else null,
-                        retryIfNeeded = attempt < 2
-                    )
+                    cleanup("Lỗi lưu ảnh: ${e.message}")
                 } finally {
                     try {
                         image.close()
@@ -273,10 +259,7 @@ class ScreenCaptureService : Service() {
             mainHandler.postDelayed(timeoutRunnable, 2000)
         } catch (e: Exception) {
             mainHandler.removeCallbacks(timeoutRunnable)
-            finishAttempt(
-                successMsg = if (attempt >= 2) "Lỗi tạo khung hình: ${e.message}" else null,
-                retryIfNeeded = attempt < 2
-            )
+            cleanup("Lỗi tạo khung hình: ${e.message}")
         }
     }
 
